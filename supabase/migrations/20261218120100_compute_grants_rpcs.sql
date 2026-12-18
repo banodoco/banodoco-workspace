@@ -16,13 +16,18 @@
 --
 --     compute_pool_state -> compute_accounts -> grant_applications -> compute_sessions
 --
--- The trusted settlement RPCs (fail_compute_session, _settle_session_to,
--- meter_compute_session, mark_session_warning_sent, finalize_compute_session)
--- carry a FUNCTION-LEVEL `SET app.compute_settlement_bypass = 'on'` so that
--- metering / termination can complete even while a guild is disabled (see
--- enforce_writable_server_guild()). Postgres scopes that GUC to the function
--- invocation and resets it on exit — including early RETURN and error paths —
--- so it can never leak into a later statement of the surrounding transaction.
+-- The trusted settlement RPCs raise `app.compute_settlement_bypass` at RUNTIME
+-- instead of via a function-level `SET` clause. Supabase Cloud's migration role
+-- is not a raw Postgres superuser, and creating a function that carries
+-- `SET app.compute_settlement_bypass = 'on'` then fails with SQLSTATE 42501
+-- (permission denied to set parameter). Every writing RPC is therefore a thin
+-- save/restore wrapper around a `public._*_impl()` body helper: the wrapper
+-- raises the GUC, calls the helper, and restores the caller's EXACT prior value
+-- on EVERY exit path -- normal return, early return and error -- so the bypass
+-- can never leak into a later statement of the surrounding transaction (see
+-- enforce_writable_server_guild()). meter_compute_session() and
+-- finalize_compute_session() write nothing of their own: they delegate every
+-- write to _settle_session_to(), whose wrapper owns their bypass for them.
 --
 -- MONEY UNITS: every *_usd_micros value is micro-USD (1e-6 USD) as BIGINT.
 -- Rates are micro-USD per second.
@@ -759,7 +764,41 @@ CREATE OR REPLACE FUNCTION public.fail_compute_session(
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-SET app.compute_settlement_bypass = 'on'
+AS $$
+DECLARE
+    v_prev   TEXT;
+    v_result JSONB;
+BEGIN
+    -- Raise the settlement bypass at runtime: a function-level `SET` clause is
+    -- rejected with SQLSTATE 42501 on Supabase Cloud's non-superuser role.
+    -- Restore the caller's exact prior value on every exit path below.
+    v_prev := COALESCE(current_setting('app.compute_settlement_bypass', TRUE), '');
+    PERFORM set_config('app.compute_settlement_bypass', 'on', TRUE);
+    BEGIN
+        v_result := public._fail_compute_session_impl(p_session_id, p_reason);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('app.compute_settlement_bypass', v_prev, TRUE);
+        RAISE;
+    END;
+    PERFORM set_config('app.compute_settlement_bypass', v_prev, TRUE);
+    RETURN v_result;
+END;
+$$;
+
+
+-- ============================================================================
+-- _fail_compute_session_impl  (internal)
+--
+-- Body of fail_compute_session(); the only half that touches the database.
+-- Split out so the public wrapper above can own the GUC save/restore.
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public._fail_compute_session_impl(
+    p_session_id BIGINT,
+    p_reason TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_session  public.compute_sessions%ROWTYPE;
@@ -879,7 +918,42 @@ CREATE OR REPLACE FUNCTION public._settle_session_to(
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-SET app.compute_settlement_bypass = 'on'
+AS $$
+DECLARE
+    v_prev   TEXT;
+    v_result JSONB;
+BEGIN
+    -- Runtime bypass (a function-level `SET` is 42501 on Supabase Cloud).
+    v_prev := COALESCE(current_setting('app.compute_settlement_bypass', TRUE), '');
+    PERFORM set_config('app.compute_settlement_bypass', 'on', TRUE);
+    BEGIN
+        v_result := public._settle_session_to_impl(
+            p_session_id, p_billable_end, p_is_final, p_termination_reason);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('app.compute_settlement_bypass', v_prev, TRUE);
+        RAISE;
+    END;
+    PERFORM set_config('app.compute_settlement_bypass', v_prev, TRUE);
+    RETURN v_result;
+END;
+$$;
+
+
+-- ============================================================================
+-- _settle_session_to_impl  (internal)
+--
+-- Body of _settle_session_to(); performs every settlement write. Split out so
+-- the wrapper above can own the GUC save/restore.
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public._settle_session_to_impl(
+    p_session_id BIGINT,
+    p_billable_end TIMESTAMPTZ,
+    p_is_final BOOLEAN,
+    p_termination_reason TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_pre           public.compute_sessions%ROWTYPE;
@@ -1241,7 +1315,6 @@ CREATE OR REPLACE FUNCTION public.meter_compute_session(
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-SET app.compute_settlement_bypass = 'on'
 AS $$
 DECLARE
     v_settle          JSONB;
@@ -1345,7 +1418,40 @@ CREATE OR REPLACE FUNCTION public.mark_session_warning_sent(
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-SET app.compute_settlement_bypass = 'on'
+AS $$
+DECLARE
+    v_prev   TEXT;
+    v_result JSONB;
+BEGIN
+    -- Runtime bypass (a function-level `SET` is 42501 on Supabase Cloud).
+    v_prev := COALESCE(current_setting('app.compute_settlement_bypass', TRUE), '');
+    PERFORM set_config('app.compute_settlement_bypass', 'on', TRUE);
+    BEGIN
+        v_result := public._mark_session_warning_sent_impl(p_session_id, p_kind, p_sent_at);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('app.compute_settlement_bypass', v_prev, TRUE);
+        RAISE;
+    END;
+    PERFORM set_config('app.compute_settlement_bypass', v_prev, TRUE);
+    RETURN v_result;
+END;
+$$;
+
+
+-- ============================================================================
+-- _mark_session_warning_sent_impl  (internal)
+--
+-- Body of mark_session_warning_sent(). Split out so the wrapper above can own
+-- the GUC save/restore.
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public._mark_session_warning_sent_impl(
+    p_session_id BIGINT,
+    p_kind TEXT,
+    p_sent_at TIMESTAMPTZ
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_session public.compute_sessions%ROWTYPE;
@@ -1424,7 +1530,6 @@ CREATE OR REPLACE FUNCTION public.finalize_compute_session(
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-SET app.compute_settlement_bypass = 'on'
 AS $$
 DECLARE
     v_settle JSONB;
@@ -2129,6 +2234,11 @@ REVOKE ALL ON FUNCTION public._settle_session_to(bigint, timestamptz, boolean, t
 REVOKE ALL ON FUNCTION public.meter_compute_session(bigint, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.mark_session_warning_sent(bigint, text, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.finalize_compute_session(bigint, timestamptz, text) FROM PUBLIC, anon, authenticated;
+-- Internal body helpers: owner-only (reached solely through the SECURITY DEFINER
+-- wrapper of the same name) — no EXECUTE for anon / authenticated / service_role.
+REVOKE ALL ON FUNCTION public._fail_compute_session_impl(bigint, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._settle_session_to_impl(bigint, timestamptz, boolean, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public._mark_session_warning_sent_impl(bigint, text, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.submit_compute_reup(bigint, bigint, bigint, bigint, text, numeric, bigint, bigint, boolean) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.resolve_admin_reup(bigint, bigint, boolean) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.record_treasury_conversion(bigint, text, numeric, bigint, bigint) FROM PUBLIC, anon, authenticated;
